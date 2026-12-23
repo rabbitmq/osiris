@@ -520,7 +520,8 @@ handle_info({socket, Socket}, #?MODULE{cfg = #cfg{name = Name,
                    [Other, Token]),
             {stop, invalid_token, State};
         {error, Reason} ->
-            ?WARN_(Name, "error awaiting token ~w", [Reason])
+            ?WARN_(Name, "error awaiting token ~w", [Reason]),
+            {stop, Reason, State}
     end;
 handle_info({tcp, Socket, Bin}, State) ->
     handle_incoming_data(Socket, Bin, State);
