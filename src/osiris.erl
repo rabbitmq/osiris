@@ -90,7 +90,8 @@
 -type reader_options() :: #{transport => tcp | ssl,
                             chunk_selector => all | user_data,
                             filter_spec => osiris_bloom:filter_spec(),
-                            read_ahead => boolean() | non_neg_integer()
+                            read_ahead => boolean() | non_neg_integer(),
+                            sendfile_counter => atomics:atomics_ref()
                            }.
 
 -export_type([name/0,

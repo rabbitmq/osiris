@@ -112,6 +112,7 @@ all_tests() ->
      read_ahead_send_file,
      read_ahead_send_file_filter,
      read_ahead_send_file_on_off,
+     sendfile_counter,
      resolve_offset_spec_empty,
      resolve_offset_spec_empty_directory,
      resolve_offset_spec,
@@ -2702,12 +2703,19 @@ samples_fail_with_io_error_unix(Config) ->
         application:unset_env(osiris, max_segment_size_chunks)
     end.
 
-assert_sendfile_pread(T, ExpectedSendfile, ExpectedPread) ->
+uses_sendfile() ->
     case os:type() of
-        {unix, darwin} ->
+        {unix, darwin} -> false;
+        {win32, _} -> false;
+        _ -> true
+    end.
+
+assert_sendfile_pread(T, ExpectedSendfile, ExpectedPread) ->
+    case uses_sendfile() of
+        false ->
             ?assertEqual(0, osiris_tracer:call_count(T, file, sendfile)),
             ?assertEqual(ExpectedPread + ExpectedSendfile, osiris_tracer:call_count(T, file, pread));
-        _ ->
+        true ->
             ?assertEqual(ExpectedSendfile, osiris_tracer:call_count(T, file, sendfile)),
             ?assertEqual(ExpectedPread, osiris_tracer:call_count(T, file, pread))
     end.
@@ -2856,6 +2864,41 @@ read_ahead_send_file(Config) ->
          osiris_log:close(Rd1),
          osiris_log:close(Wr1)
      end || FSize <- FilterSizes, RType <- RTypes],
+    ok.
+
+sendfile_counter(Config) ->
+    RAL = 4096,
+    Cnt = atomics:new(1, [{signed, false}]),
+    Conf0 = ?config(osiris_conf, Config),
+    Options = maps:get(options, Conf0, #{}),
+    Conf = Conf0#{options => Options#{transport => tcp,
+                                      sendfile_counter => Cnt}},
+    Small = [<<"hi">>, <<"ho">>],
+    Large = [binary:copy(<<"b">>, RAL * 2)],
+    W0 = osiris_log:init(Conf),
+    {_, W1} = write_committed(Small, W0),
+    {_, W2} = write_committed(Large, W1),
+    {ok, R0} = init_reader(offset, Conf#{shared => osiris_log:get_shared(W2)}),
+    {CS, SS, _} = CSC = client_server_connect(),
+    Send = fun(Entries, R) ->
+                   [_, _, D, _] = ra_fake_chunk(Entries),
+                   Before = atomics:get(Cnt, 1),
+                   {ok, R1} = osiris_log:send_file(CS, R),
+                   {ok, _} = recv(SS, ?HEADER_SIZE_B + byte_size(D)),
+                   {byte_size(D), atomics:get(Cnt, 1) - Before, R1}
+           end,
+    {_, SmallCounted, R1} = Send(Small, R0),
+    {LargeSize, LargeCounted, R2} = Send(Large, R1),
+    ?assertEqual(0, SmallCounted),
+    case uses_sendfile() of
+        false ->
+            ?assertEqual(0, LargeCounted);
+        true ->
+            ?assertEqual(LargeSize, LargeCounted)
+    end,
+    client_server_close(CSC),
+    osiris_log:close(R2),
+    osiris_log:close(W2),
     ok.
 
 read_ahead_send_file_filter(Config) ->

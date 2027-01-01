@@ -456,7 +456,8 @@
          filter :: undefined | osiris_bloom:mstate(),
          filter_size = ?DEFAULT_FILTER_SIZE :: osiris_bloom:filter_size(),
          read_ahead = #ra{} :: #ra{},
-         use_sendfile = true :: boolean()}).
+         use_sendfile = true :: boolean(),
+         sendfile_counter :: undefined | atomics:atomics_ref()}).
 -record(write,
         {type = writer :: writer | acceptor,
          segment_size = {?LOG_HEADER_SIZE, 0} :: {non_neg_integer(), non_neg_integer()},
@@ -1087,6 +1088,8 @@ use_sendfile(ssl) -> false;
 use_sendfile(tcp) ->
     case os:type() of
         {unix, darwin} -> false;
+        %% `file:sendfile/5` falls back to `gen_tcp:send/2` on Windows.
+        {win32, _} -> false;
         _ -> true
     end.
 
@@ -1376,6 +1379,8 @@ open_offset_reader_at(SegmentFile, NextChunkId, FilePos,
                                next_offset = NextChunkId,
                                transport = maps:get(transport, Options, tcp),
                                use_sendfile = use_sendfile(maps:get(transport, Options, tcp)),
+                               sendfile_counter = maps:get(sendfile_counter, Options,
+                                                           undefined),
                                filter = FilterMatcher,
                                read_ahead = ra(Conf)},
                   fd = Fd}}.
@@ -1801,7 +1806,8 @@ send_file(Sock,
                                 chunk_selector = Selector,
                                 transport = Transport,
                                 filter_size = RaFs,
-                                use_sendfile = UseSendfile}} = State0,
+                                use_sendfile = UseSendfile,
+                                sendfile_counter = SendfileCnt}} = State0,
           Callback) ->
     case read_header0(State0) of
         {ok, #{type := ChType,
@@ -1850,7 +1856,7 @@ send_file(Sock,
                             case send(Transport, Sock, [FrameHeader, HeaderData]) of
                                 ok ->
                                     case sendfile(UseSendfile, Transport, Fd, Sock,
-                                                  DataPos, ToSend) of
+                                                  DataPos, ToSend, SendfileCnt) of
                                         ok ->
                                             State = State1#?MODULE{mode = Read},
                                             {ok, State};
@@ -2664,25 +2670,32 @@ max_segment_size_reached(
     CurrentSizeBytes >= MaxSizeBytes orelse
     CurrentSizeChunks >= MaxSizeChunks.
 
-sendfile(_UseSendfile, _Transport, _Fd, _Sock, _Pos, 0) ->
+sendfile(_UseSendfile, _Transport, _Fd, _Sock, _Pos, 0, _Cnt) ->
     ok;
-sendfile(true, Transport, Fd, Sock, Pos, ToSend) ->
+sendfile(true, Transport, Fd, Sock, Pos, ToSend, Cnt) ->
     case file:sendfile(Fd, Sock, Pos, ToSend, []) of
         {ok, 0} ->
             %% TODO add counter for this?
-            sendfile(true, Transport, Fd, Sock, Pos, ToSend);
+            sendfile(true, Transport, Fd, Sock, Pos, ToSend, Cnt);
         {ok, BytesSent} ->
-            sendfile(true, Transport, Fd, Sock, Pos + BytesSent, ToSend - BytesSent);
+            count_sendfile_bytes(Cnt, BytesSent),
+            sendfile(true, Transport, Fd, Sock, Pos + BytesSent,
+                     ToSend - BytesSent, Cnt);
         {error, _} = Err ->
             Err
     end;
-sendfile(false, Transport, Fd, Sock, Pos, ToSend) ->
+sendfile(false, Transport, Fd, Sock, Pos, ToSend, _Cnt) ->
     case file:pread(Fd, Pos, ToSend) of
         {ok, Data} ->
             send(Transport, Sock, Data);
         {error, _} = Err ->
             Err
     end.
+
+count_sendfile_bytes(undefined, _BytesSent) ->
+    ok;
+count_sendfile_bytes(Cnt, BytesSent) ->
+    atomics:add(Cnt, 1, BytesSent).
 
 send(tcp, Sock, Data) ->
     gen_tcp:send(Sock, Data);
